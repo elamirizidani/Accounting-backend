@@ -111,23 +111,52 @@ router.get('/:id', async (req, res) => {
 
 // Update a quotation
 router.patch('/:id', async (req, res) => {
+//   console.log(req.params.id);
+//   console.log(JSON.stringify(req.body, null, 2)); // Better logging
+  
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(404).send({ error: 'Invalid quotation ID' });
+      return res.status(404).send({ error: 'Invalid lpo ID' });
     }
     
-    const quotation = await Quotation.findByIdAndUpdate(
+    // Transform items to ensure proper structure
+    if (req.body.items) {
+      req.body.items = req.body.items.map(item => {
+        // Ensure service is just the ObjectId string, not an object
+        if (item.service && typeof item.service === 'object') {
+          // If service is an object with _id, extract just the _id
+          item.service = item.service._id || item.service;
+        }
+        
+        // Ensure code is just the ObjectId string, not an object
+        if (item.code && typeof item.code === 'object') {
+          item.code = item.code._id || item.code;
+        }
+        
+        // Convert string numbers to actual numbers
+        if (typeof item.quantity === 'string') item.quantity = Number(item.quantity);
+        if (typeof item.unitCost === 'string') item.unitCost = Number(item.unitCost);
+        if (typeof item.vat === 'string') item.vat = Number(item.vat);
+        if (typeof item.total === 'string') item.total = Number(item.total);
+        
+        return item;
+      });
+    }
+    
+    const lpo = await Quotation.findByIdAndUpdate(
       req.params.id,
       req.body,
       { new: true, runValidators: true }
     ).populate('billedBy').populate('billedTo').populate('items.service');
     
-    if (!quotation) {
-      return res.status(404).send({ error: 'Quotation not found' });
+    if (!lpo) {
+      return res.status(404).send({ error: 'lpo not found' });
     }
     
-    res.send(quotation);
+    res.send(lpo);
   } catch (error) {
+    // console.log('Error:', error.message);
+    // console.log('Full error:', error);
     res.status(400).send({ error: error.message });
   }
 });
