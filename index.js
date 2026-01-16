@@ -31,6 +31,7 @@ app.use('/api/companies', require('./routes/companyRoutes'));
 app.use('/api/services', require('./routes/service'));
 app.use('/api/quotation', require('./routes/Quotation'));
 app.use('/api/invoice', require('./routes/invoice'));
+app.use('/api/lpo', require('./routes/lpo'));
 
 // Error handling middleware
 app.use(require('./middlewares/errorHandler'));
