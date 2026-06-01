@@ -1,17 +1,16 @@
 const Quotation = require('../models/Quotation');
 const Customer = require('../models/Customer');
 const Company = require('../models/Company');
+const {
+  reserveDocumentNumber,
+  withOptionalTransaction,
+} = require('../utils/documentSequences');
 
 
 // const generateQuotationId = async () => {
 //   const count = await Quotation.countDocuments();
 //   return `Q${10000 + count + 1}`;
 // }
-
-const generateQuotationId = (prefix = 'Q-', length = 5) => {
-  const randomNumber = Math.floor(Math.random() * Math.pow(10, length));
-  return prefix + String(randomNumber).padStart(length, '0');
-};
 
 const calculateItemTotal = (item, enableTax) => {
   const subtotal = item.quantity * item.unitCost;
@@ -72,13 +71,22 @@ exports.createQuotation = async (req, res) => {
       return res.status(400).json({ message: 'Customer not found' });
     }
 
-    const quotationId = await generateQuotationId();
-    const quotation = new Quotation({
-      quotationId,
-      ...req.body
+    const savedQuotation = await withOptionalTransaction(async (session) => {
+      const documentNumber = await reserveDocumentNumber({
+        documentType: 'proforma',
+        date: req.body.quotationDate || new Date(),
+        session,
+      });
+
+      const quotation = new Quotation({
+        quotationId: documentNumber.number,
+        ...req.body
+      });
+
+      await quotation.save({ session });
+      return quotation;
     });
 
-    const savedQuotation = await quotation.save();
     res.status(201).json(savedQuotation);
   } catch (err) {
     res.status(400).json({ message: err.message });

@@ -2,65 +2,34 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const LPO = require('../models/LPO');
-
-
-// const generatelpoId = async (prefix = 'P-#', length = 2) => {
-//   const count = await lpo.countDocuments();
-//   const currentYear = new Date().getFullYear();
-//   const lastTwoDigits = currentYear.toString().slice(-2);
-//   const sequenceNumber = count === 0 ? 43 : count + 1;
-//   return prefix + sequenceNumber + `/${lastTwoDigits}`;
-// };
-
-
-const generatelpoId = async (prefix = 'LPO-#') => {
-  const currentYear = new Date().getFullYear();
-  const lastTwoDigits = currentYear.toString().slice(-2);
-  
-  // Find the most recent lpo to check the year
-  const lastlpo = await LPO.findOne()
-    .sort({ createdAt: -1 })
-    .select('lpoId createdAt');
-  
-  let sequenceNumber;
-  
-  if (!lastlpo) {
-    // First lpo ever - start from 43
-    sequenceNumber = 43;
-  } else {
-    // Extract year from the last lpo's ID or creation date
-    const lastlpoYear = lastlpo.createdAt 
-      ? new Date(lastlpo.createdAt).getFullYear()
-      : parseInt(lastlpo.lpoId.split('/')[1]) + 2000;
-    
-    if (lastlpoYear < currentYear) {
-      // New year - reset to 1
-      sequenceNumber = 1;
-    } else {
-      // Same year - increment from the last number
-      const match = lastlpo.lpoId.match(new RegExp(`^${prefix}(\\d+)/`));
-      if (match && match[1]) {
-        sequenceNumber = parseInt(match[1]) + 1;
-      } else {
-        sequenceNumber = 43; // Fallback
-      }
-    }
-  }
-  
-  return `${prefix}${sequenceNumber}/${lastTwoDigits}`;
-};
+const {
+  reserveDocumentNumber,
+  withOptionalTransaction,
+} = require('../utils/documentSequences');
 
 
 router.post('/', async (req, res) => {
   try {
-    req.body.lpoId = await generatelpoId();
-    // console.log(req.body)
-    const lpo = new LPO(req.body);
-    await lpo.save();
+    const lpo = await withOptionalTransaction(async (session) => {
+      const documentNumber = await reserveDocumentNumber({
+        documentType: 'lpo',
+        date: req.body.lpoDate || req.body.quotationDate || new Date(),
+        session,
+      });
+
+      const lpoDoc = new LPO({
+        ...req.body,
+        lpoId: documentNumber.number,
+        lpoDate: req.body.lpoDate || req.body.quotationDate || new Date(),
+      });
+
+      await lpoDoc.save({ session });
+      return lpoDoc;
+    });
+
     res.status(201).send(lpo);
 
   } catch (error) {
-    console.log(error.message)
     res.status(400).send({ error: error.message });
   }
 });
@@ -98,7 +67,7 @@ router.get('/:id', async (req, res) => {
       .populate('billedBy')
       .populate('billedTo')
       .populate('items.service')
-      .populate('items.service.code');
+      .populate('items.code');
       
     if (!lpo) {
       return res.status(404).send({ error: 'lpo not found' });
@@ -148,7 +117,7 @@ router.patch('/:id', async (req, res) => {
       req.params.id,
       req.body,
       { new: true, runValidators: true }
-    ).populate('billedBy').populate('billedTo').populate('items.service');
+    ).populate('billedBy').populate('billedTo').populate('items.service').populate('items.code');
     
     if (!lpo) {
       return res.status(404).send({ error: 'lpo not found' });
@@ -170,7 +139,7 @@ router.delete('/:id', async (req, res) => {
       return res.status(404).send({ error: 'Invalid lpo ID' });
     }
     
-    const lpo = await lpo.findByIdAndDelete(req.params.id);
+    const lpo = await LPO.findByIdAndDelete(req.params.id);
     
     if (!lpo) {
       return res.status(404).send({ error: 'lpo not found' });
@@ -190,7 +159,7 @@ router.patch('/:id/status', async (req, res) => {
       return res.status(400).send({ error: 'Invalid status' });
     }
     
-    const lpo = await lpo.findByIdAndUpdate(
+    const lpo = await LPO.findByIdAndUpdate(
       req.params.id,
       { status },
       { new: true }

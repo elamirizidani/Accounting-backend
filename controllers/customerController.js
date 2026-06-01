@@ -1,13 +1,11 @@
 const Customer = require('../models/Customer');
 const Invoice = require('../models/Invoice');
 const Quotation = require('../models/Quotation');
+const {
+  reserveDocumentNumber,
+  withOptionalTransaction,
+} = require('../utils/documentSequences');
 
-
-const generateCompanyCode = async (prefix = 'C') => {
-  const count = await Customer.countDocuments();
-  const sequenceNumber = count + 1;
-  return prefix + `${sequenceNumber.toString().padStart(4, '0')}`;
-};
 
 // @desc    Get all customers
 // @route   GET /api/customers
@@ -100,10 +98,21 @@ exports.getCustomersDetails = async (req,res)=>{
 // @access  Public
 exports.createCustomer = async (req, res) => {
   try {
-    req.body.customerCode = await generateCompanyCode();
-    console.log(req.body)
-    const customer = new Customer(req.body);
-    const savedCustomer = await customer.save();
+    const savedCustomer = await withOptionalTransaction(async (session) => {
+      const documentNumber = await reserveDocumentNumber({
+        documentType: 'customer',
+        session,
+      });
+
+      const customer = new Customer({
+        ...req.body,
+        customerCode: documentNumber.number,
+      });
+
+      await customer.save({ session });
+      return customer;
+    });
+
     res.status(201).json(savedCustomer);
   } catch (err) {
     res.status(400).json({ message: err.message });

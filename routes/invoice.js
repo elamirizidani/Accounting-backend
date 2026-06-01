@@ -1,455 +1,497 @@
-
 const express = require('express');
 const router = express.Router();
 const Invoice = require('../models/Invoice');
 const Quotation = require('../models/Quotation');
-const nodemailer = require('nodemailer');
+const { randomUUID } = require('crypto');
 
+const {
+  INVOICE_TRACKS,
+  listCounters,
+  normalizeTrack,
+  reserveDocumentNumber,
+  withOptionalTransaction,
+} = require('../utils/documentSequences');
 
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS
+const populateInvoice = {
+  path: 'quotation',
+  populate: [
+    { path: 'billedTo' },
+    { path: 'billedBy' },
+    { path: 'items.service' },
+    { path: 'items.code' },
+  ],
+};
+
+function calculateDueDate(invoiceDate) {
+  const date = invoiceDate ? new Date(invoiceDate) : new Date();
+  date.setDate(date.getDate() + 30);
+  return date;
+}
+
+function normalizeItems(items = []) {
+  return items.map((item) => ({
+    ...item,
+    service: item.service && typeof item.service === 'object' ? item.service._id : (item.service || undefined),
+    code: item.code && typeof item.code === 'object' ? item.code._id : (item.code || undefined),
+    quantity: Number(item.quantity || 1),
+    unitCost: Number(item.unitCost || 0),
+    vat: Number(item.vat || 0),
+    total: Number(item.total || 0),
+  }));
+}
+
+function pickDefined(source, keys) {
+  return keys.reduce((picked, key) => {
+    if (source[key] !== undefined) {
+      picked[key] = source[key];
+    }
+    return picked;
+  }, {});
+}
+
+function getIdempotencyKey(req) {
+  return req.get('Idempotency-Key') || req.body.idempotencyKey || randomUUID();
+}
+
+function getInvoiceTrack(req) {
+  const requestedTrack = req.body.invoiceTrack || req.body.track || req.body.invoiceType || 'structured';
+  const track = normalizeTrack(requestedTrack);
+
+  if (!INVOICE_TRACKS.includes(track)) {
+    const error = new Error('invoiceTrack must be either "structured" or "unstructured"');
+    error.statusCode = 400;
+    throw error;
   }
-});
 
+  return track;
+}
 
-router.post('/',async (req,res)=>{
-    try {
-        const { 
-          quotation,
-          invoiceDate,
-      dueDate,
-      status = 'approved',
-      paymentTerms,
-      totalAmount,
-      paymentMethod='',
-      notes,
-      extraEmail,
-      invoiceStatus
-         } = req.body;
-let quotationData;
+async function getOrCreateQuotation(req, session) {
+  const { quotation } = req.body;
 
+  if (quotation) {
+    const quotationData = await Quotation.findById(quotation)
+      .populate('billedTo')
+      .populate('billedBy')
+      .session(session || null);
 
-if (quotation) {
-      // Case 1: Using existing quotation
-      quotationData = await Quotation.findById(quotation)
-        .populate('billedTo')
-        .populate('billedBy');
-      if (!quotationData) {
-        return res.status(404).json({ message: 'Quotation not found' });
-      }
-      
-      if (quotationData.status !== 'approved') {
-        return res.status(400).json({ 
-          message: 'Only approved quotations can be converted to invoices' 
-        });
-      }
-    }
-    else {
-      try {
-        req.body.quotationId = await generateQuotationId();
-        const newQuotation = new Quotation(req.body);
-        quotationData = await newQuotation.save();
-        
-        // Populate the references
-        quotationData = await Quotation.findById(quotationData._id)
-          .populate('billedTo')
-          .populate('billedBy')
-          .populate('item.service')
-          .populate('item.code');
-
-      } catch (quotationError) {
-        return res.status(400).json({ 
-          message: 'Failed to create quotation',
-          error: quotationError.message 
-        });
-      }
+    if (!quotationData) {
+      const error = new Error('Quotation not found');
+      error.statusCode = 404;
+      throw error;
     }
 
-
-    const invoiceCount = await Invoice.countDocuments();
-    const invoiceNumber = `INV-#${(invoiceCount + 1).toString().padStart(4, '0')}`;
-
-
-    const invoice = new Invoice({
-      invoiceNumber,
-      quotation: quotationData._id,
-      invoiceDate: invoiceDate || new Date(), // Default to current date if not provided
-      dueDate: dueDate || calculateDueDate(invoiceDate), // Add your due date calculation logic
-      status:invoiceStatus,
-      paymentTerms: paymentTerms || 'Due on receipt', // Default payment terms
-      totalAmount: totalAmount || quotationData.totalAmount, // Use quotation total if not provided
-      paymentMethod,
-      notes,
-      extraEmail:extraEmail
-    });
-    
-    await invoice.save();
-    quotationData.convertedToInvoice = true;
-    quotationData.invoice = invoice._id;
-    await quotationData.save();
-    
-    // Return populated invoice
-    const populatedInvoice = await Invoice.findById(invoice._id)
-      .populate({
-        path: 'quotation',
-        populate: [
-          { path: 'billedTo' },
-          { path: 'billedBy' },
-          { path: 'items.service'},
-          { path: 'items.code'}
-        ]
-      });
-    // sendConfirmationEmail(populatedInvoice)
-    res.status(201).json(populatedInvoice);
-    } catch (error) {
-        res.status(500).json({ message: error.message });
+    if (quotationData.status !== 'approved') {
+      const error = new Error('Only approved quotations can be converted to invoices');
+      error.statusCode = 400;
+      throw error;
     }
-})
 
+    if (quotationData.convertedToInvoice && quotationData.invoice) {
+      const error = new Error('This quotation has already been converted to an invoice');
+      error.statusCode = 409;
+      throw error;
+    }
 
+    return quotationData;
+  }
 
-router.get('/', async (req, res) => {
+  const proformaNumber = await reserveDocumentNumber({
+    documentType: 'proforma',
+    date: req.body.quotationDate || req.body.invoiceDate || new Date(),
+    session,
+  });
+
+  const quotationData = new Quotation({
+    ...req.body,
+    quotationId: proformaNumber.number,
+    status: 'approved',
+    items: normalizeItems(req.body.items),
+  });
+
+  await quotationData.save({ session });
+  return quotationData;
+}
+
+router.get('/counters', async (req, res) => {
   try {
-    // Get invoices sorted by date
-    const invoices = await Invoice.find().sort({ createdAt: -1 })
-      .populate({
-        path: 'quotation',
-        populate: [
-          { path: 'billedTo' },
-          { path: 'billedBy' },
-          { path: 'items.service' },
-          { path: 'items.code' }
-        ]
-      });
-
-    // Get current date info
-    const now = new Date();
-    const currentMonth = now.getMonth() + 1; // JavaScript months are 0-indexed
-    const currentYear = now.getFullYear();
-    
-    // Calculate previous month (handle year change)
-    let prevMonth = currentMonth - 1;
-    let prevYear = currentYear;
-    if (prevMonth === 0) {
-      prevMonth = 12;
-      prevYear--;
-    }
-
-    // Aggregate counts for current month and previous month
-    const [currentMonthCounts, previousMonthCounts,totalAmounts, paidAmounts] = await Promise.all([
-      // Current month aggregation
-      Invoice.aggregate([
-        {
-          $match: {
-            $expr: {
-              $and: [
-                { $eq: [{ $month: "$createdAt" }, currentMonth] },
-                { $eq: [{ $year: "$createdAt" }, currentYear] }
-              ]
-            }
-          }
-        },
-        {
-          $group: {
-            _id: "$status",
-            count: { $sum: 1 }
-          }
-        },
-        {
-          $project: {
-            status: "$_id",
-            count: 1,
-            _id: 0
-          }
-        },
-      ]),
-      
-      // Previous month aggregation
-      Invoice.aggregate([
-        {
-          $match: {
-            $expr: {
-              $and: [
-                { $eq: [{ $month: "$createdAt" }, prevMonth] },
-                { $eq: [{ $year: "$createdAt" }, prevYear] }
-              ]
-            }
-          }
-        },
-        {
-          $group: {
-            _id: "$status",
-            count: { $sum: 1 }
-          }
-        },
-        {
-          $project: {
-            status: "$_id",
-            count: 1,
-            _id: 0
-          }
-        }
-      ]),
-
-Invoice.aggregate([
-        {
-          $match: {
-            status: { $ne: "draft" },
-            totalAmount: { $exists: true, $ne: null, $ne: "" }
-          }
-        },
-        {
-          $addFields: {
-            totalAmountNum: {
-              $cond: {
-                if: { $eq: [{ $type: "$totalAmount" }, "string"] },
-                then: { $toDouble: "$totalAmount" },
-                else: "$totalAmount"
-              }
-            }
-          }
-        },
-        {
-          $match: {
-            totalAmountNum: { $ne: null, $gte: 0 }  // Filter out invalid conversions
-          }
-        },
-        {
-          $group: {
-            _id: null,
-            totalAmount: { $sum: "$totalAmountNum" },
-            count: { $sum: 1 }
-          }
-        }
-      ]),
-
-      // Fixed: Total amount of paid invoices (convert string to number)
-      Invoice.aggregate([
-        {
-          $match: {
-            status: "paid",
-            totalAmount: { $exists: true, $ne: null, $ne: "" }
-          }
-        },
-        {
-          $addFields: {
-            totalAmountNum: {
-              $cond: {
-                if: { $eq: [{ $type: "$totalAmount" }, "string"] },
-                then: { $toDouble: "$totalAmount" },
-                else: "$totalAmount"
-              }
-            }
-          }
-        },
-        {
-          $match: {
-            totalAmountNum: { $ne: null, $gte: 0 }  // Filter out invalid conversions
-          }
-        },
-        {
-          $group: {
-            _id: null,
-            totalAmount: { $sum: "$totalAmountNum" },
-            count: { $sum: 1 }
-          }
-        }
-      ])
-    ]);
-
-    console.log('Total amounts aggregation result:', totalAmounts);
-    console.log('Paid amounts aggregation result:', paidAmounts);
-
-    // Convert arrays to objects for easier access
-    const currentCounts = {};
-    currentMonthCounts.forEach(item => {
-      currentCounts[item.status] = item.count;
-    });
-
-    const previousCounts = {};
-    previousMonthCounts.forEach(item => {
-      previousCounts[item.status] = item.count;
-    });
-
-    // Calculate percentage changes for each status
-    const statusChanges = {};
-    const allStatuses = new Set([
-      ...Object.keys(currentCounts),
-      ...Object.keys(previousCounts)
-    ]);
-
-    allStatuses.forEach(status => {
-      const current = currentCounts[status] || 0;
-      const previous = previousCounts[status] || 0;
-      
-      if (previous === 0) {
-        // Handle division by zero (new status or no previous data)
-        statusChanges[status] = current > 0 ? 100 : 0;
-      } else {
-        const change = ((current - previous) / previous) * 100;
-        statusChanges[status] = parseFloat(change.toFixed(2)); // Round to 2 decimal places
-      }
-    });
-
-    // Get overall status counts (not filtered by month)
-    const statusCounts = await Invoice.aggregate([
-      {
-        $group: {
-          _id: "$status",
-          count: { $sum: 1 }
-        }
-      },
-      {
-        $project: {
-          status: "$_id",
-          count: 1,
-          _id: 0
-        }
-      }
-    ]);
-
-    const counts = {};
-    statusCounts.forEach(item => {
-      counts[item.status] = item.count;
-    });
-    
-    const totalAmountExceptDraft = totalAmounts.length > 0 ? totalAmounts[0].totalAmount : 0;
-    const totalPaidAmount = paidAmounts.length > 0 ? paidAmounts[0].totalAmount : 0;
-
-    res.status(200).json({
-      invoices,
-      statusCounts: counts,
-      monthlyStatusChanges: statusChanges,
-      currentMonthCounts: currentCounts,
-      previousMonthCounts: previousCounts,
-      totalAmountExceptDraft,
-      totalPaidAmount
-    });
-
+    const counters = await listCounters();
+    res.status(200).json(counters);
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
 });
 
-function calculateDueDate(invoiceDate) {
-  const date = invoiceDate ? new Date(invoiceDate) : new Date();
-  date.setDate(date.getDate() + 30); // 30 days by default
-  return date;
-}
-const generateQuotationId = async (prefix = 'P-', length = 2) => {
-  const count = await Quotation.countDocuments();
-  const currentYear = new Date().getFullYear();
-  const lastTwoDigits = currentYear.toString().slice(-2);
-  const sequenceNumber = count === 0 ? 14 : count + 1;
-  return prefix + sequenceNumber + `/${lastTwoDigits}`;
-};
-
-
-
-
-async function sendConfirmationEmail(invoice) {
-
-   const emailHtml = `
-    <div style="font-family: Arial, sans-serif; color: #333; max-width: 700px; margin: auto; padding: 20px; border: 1px solid #eee; border-radius: 10px;">
-      <!-- Header -->
-      <div style="text-align: center; margin-bottom: 30px;">
-        <img src="${process.env.COMPANY_LOGO}" alt="Company Logo" style="max-width: 150px;">
-        <h2 style="color: #2c3e50;">Invoice Confirmation</h2>
-      </div>
-
-      <!-- Greeting -->
-      <p>Dear ${invoice?.quotation?.billedTo?.name},</p>
-      <p>We are pleased to confirm your invoice. Please find the details below:</p>
-
-      <!-- Invoice Details Table -->
-      <table style="width: 100%; border-collapse: collapse; margin: 20px 0;">
-        <tr>
-          <td style="padding: 8px; border: 1px solid #ddd;"><strong>Invoice Number</strong></td>
-          <td style="padding: 8px; border: 1px solid #ddd;">${invoice?.invoiceNumber}</td>
-        </tr>
-        <tr>
-          <td style="padding: 8px; border: 1px solid #ddd;"><strong>Invoice Date</strong></td>
-          <td style="padding: 8px; border: 1px solid #ddd;">${invoice?.invoiceDate}</td>
-        </tr>
-        <tr>
-          <td style="padding: 8px; border: 1px solid #ddd;"><strong>Due Date</strong></td>
-          <td style="padding: 8px; border: 1px solid #ddd;">${invoice?.dueDate}</td>
-        </tr>
-        <tr>
-          <td style="padding: 8px; border: 1px solid #ddd;"><strong>Amount Due</strong></td>
-          <td style="padding: 8px; border: 1px solid #ddd;">${invoice?.quotation?.currency} ${invoice?.totalAmount}</td>
-        </tr>
-      </table>
-
-      <!-- Itemized List -->
-      ${invoice?.quotation?.items && invoice?.quotation?.items?.length > 0 ? `
-      <h3>Items:</h3>
-      <table style="width: 100%; border-collapse: collapse;">
-        <tr style="background-color: #f5f5f5;">
-          <th style="padding: 8px; border: 1px solid #ddd;">Service</th>
-          <th style="padding: 8px; border: 1px solid #ddd;">Quantity</th>
-          <th style="padding: 8px; border: 1px solid #ddd;">Unit Price</th>
-          <th style="padding: 8px; border: 1px solid #ddd;">Total</th>
-        </tr>
-        ${invoice?.quotation?.items?.map(item => `
-        <tr>
-          <td style="padding: 8px; border: 1px solid #ddd;">${item?.service?.service}</td>
-          <td style="padding: 8px; border: 1px solid #ddd;">${item?.quantity}</td>
-          <td style="padding: 8px; border: 1px solid #ddd;">${invoice?.quotation?.currency} ${item?.unitCost}</td>
-          <td style="padding: 8px; border: 1px solid #ddd;">${invoice?.quotation?.currency} ${item?.total}</td>
-        </tr>`).join('')}
-      </table>` : ''}
-
-      <!-- Payment Info -->
-      
-      <p style="margin-top: 20px;">BANK DETAILS:</p>
-      <table>
-        <tr>
-          <td className='p-1'><strong>Bank Name:</strong></td>
-          <td className='p-1'><strong>Bank of Kigali</strong></td>
-        </tr>
-        <tr>
-          <td className='p-1'><strong>Account Name:</strong></td>
-          <td className='p-1'><strong>SYMBOLIX Ltd</strong></td>
-        </tr>
-        <tr>
-          <td className='p-1'><strong>Account No:</strong></td>
-          <td className='p-1'><strong>100089237666</strong></td>
-        </tr>
-        <tr>
-          <td className='p-1'><strong>Swift Code</strong></td>
-          <td className='p-1'><strong>BKIGRWRW</strong></td>
-        </tr>
-      </table>
-      <p style="padding: 10px; background-color: #f9f9f9; border-left: 4px solid #2c3e50;">${invoice?.note || ''}</p>
-
-      <!-- Footer -->
-      <p style="margin-top: 30px;">If you have any questions regarding this invoice, please contact us at 
-      <a href="mailto:${invoice?.quotation?.billedBy?.email}">${invoice?.quotation?.billedBy?.email}</a> or call <a href="tel:${invoice?.quotation?.billedBy?.phone}">${invoice?.quotation?.billedBy?.phone}</a>.</p>
-
-      <p style="color: #888; font-size: 12px; margin-top: 20px;">
-        This is an automated email. Please do not reply directly to this message.
-      </p>
-    </div>
-  `;
-
-  const mailOptions = {
-    from: process.env.EMAIL_USER,
-    to: invoice?.quotation?.billedTo?.email,
-    cc:invoice.extraEmail || '',
-    subject: `Invoice #${invoice?.invoiceNumber} Confirmation`,
-    html: emailHtml
-  };
-
+router.post('/', async (req, res) => {
+  const idempotencyKey = getIdempotencyKey(req);
+  console.log(req.body)
+  console.log(idempotencyKey)
   try {
-    await transporter.sendMail(mailOptions);
-    console.log(`Confirmation email sent to ${invoice?.quotation?.billedTo?.name}`);
+    
+    if (idempotencyKey) {
+      const existingInvoice = await Invoice.findOne({ idempotencyKey }).populate(populateInvoice);
+      if (existingInvoice) {
+        return res.status(200).json(existingInvoice);
+      }
+    }
+
+    const track = getInvoiceTrack(req);
+
+    const invoice = await withOptionalTransaction(async (session) => {
+      const quotationData = await getOrCreateQuotation(req, session);
+      const invoiceDate = req.body.invoiceDate || new Date();
+      const invoiceNumber = await reserveDocumentNumber({
+        documentType: 'invoice',
+        track,
+        date: invoiceDate,
+        session,
+      });
+
+      const invoiceDoc = new Invoice({
+        invoiceNumber: invoiceNumber.number,
+        invoiceTrack: invoiceNumber.track,
+        sequenceNumber: invoiceNumber.sequence,
+        periodKey: invoiceNumber.periodKey,
+        idempotencyKey,
+        quotation: quotationData._id,
+        invoiceDate,
+        dueDate: req.body.dueDate || calculateDueDate(invoiceDate),
+        status: req.body.invoiceStatus || req.body.status || 'unpaid',
+        paymentTerms: req.body.paymentTerms || 'Due on receipt',
+        totalAmount: req.body.totalAmount || quotationData.totalAmount,
+        paymentMethod: req.body.paymentMethod || '',
+        notes: req.body.notes,
+        extraEmail: req.body.extraEmail,
+        issuedAt: new Date(),
+        auditTrail: [{
+          action: 'issued',
+          message: `Issued ${invoiceNumber.track} invoice ${invoiceNumber.number}`,
+        }],
+      });
+
+      await invoiceDoc.save({ session });
+
+      quotationData.convertedToInvoice = true;
+      quotationData.invoice = invoiceDoc._id;
+      await quotationData.save({ session });
+
+      return invoiceDoc;
+    });
+
+    const populatedInvoice = await Invoice.findById(invoice._id).populate(populateInvoice);
+    res.status(201).json(populatedInvoice);
   } catch (error) {
-    console.error('Error sending confirmation email:', error);
+    console.log(error)
+    const statusCode = error.statusCode || (error.code === 11000 ? 409 : 500);
+    const message = error.code === 11000
+      ? 'A document with this number already exists. Please retry the operation.'
+      : error.message;
+
+    res.status(statusCode).json({ message });
   }
-}
+});
+
+router.get('/', async (req, res) => {
+  try {
+    const { track, status } = req.query;
+    const filter = {};
+
+    if (track) filter.invoiceTrack = normalizeTrack(track);
+    if (status) filter.status = status;
+
+    const invoices = await Invoice.find(filter)
+      .sort({ createdAt: -1 })
+      .populate(populateInvoice);
+
+    const now = new Date();
+    const currentMonth = now.getMonth() + 1;
+    const currentYear = now.getFullYear();
+
+    let prevMonth = currentMonth - 1;
+    let prevYear = currentYear;
+    if (prevMonth === 0) {
+      prevMonth = 12;
+      prevYear -= 1;
+    }
+
+    const amountProjection = {
+      totalAmountNum: {
+        $convert: {
+          input: '$totalAmount',
+          to: 'double',
+          onError: 0,
+          onNull: 0,
+        },
+      },
+    };
+
+    const [
+      currentMonthCounts,
+      previousMonthCounts,
+      totalAmounts,
+      paidAmounts,
+      statusCounts,
+      trackCounts,
+    ] = await Promise.all([
+      Invoice.aggregate([
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: [{ $month: '$createdAt' }, currentMonth] },
+                { $eq: [{ $year: '$createdAt' }, currentYear] },
+              ],
+            },
+          },
+        },
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $project: { status: '$_id', count: 1, _id: 0 } },
+      ]),
+      Invoice.aggregate([
+        {
+          $match: {
+            $expr: {
+              $and: [
+                { $eq: [{ $month: '$createdAt' }, prevMonth] },
+                { $eq: [{ $year: '$createdAt' }, prevYear] },
+              ],
+            },
+          },
+        },
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $project: { status: '$_id', count: 1, _id: 0 } },
+      ]),
+      Invoice.aggregate([
+        { $match: { status: { $ne: 'draft' } } },
+        { $addFields: amountProjection },
+        { $group: { _id: null, totalAmount: { $sum: '$totalAmountNum' }, count: { $sum: 1 } } },
+      ]),
+      Invoice.aggregate([
+        { $match: { status: 'paid' } },
+        { $addFields: amountProjection },
+        { $group: { _id: null, totalAmount: { $sum: '$totalAmountNum' }, count: { $sum: 1 } } },
+      ]),
+      Invoice.aggregate([
+        { $group: { _id: '$status', count: { $sum: 1 } } },
+        { $project: { status: '$_id', count: 1, _id: 0 } },
+      ]),
+      Invoice.aggregate([
+        { $group: { _id: '$invoiceTrack', count: { $sum: 1 } } },
+        { $project: { track: '$_id', count: 1, _id: 0 } },
+      ]),
+    ]);
+
+    const currentCounts = {};
+    currentMonthCounts.forEach((item) => {
+      currentCounts[item.status] = item.count;
+    });
+
+    const previousCounts = {};
+    previousMonthCounts.forEach((item) => {
+      previousCounts[item.status] = item.count;
+    });
+
+    const statusChanges = {};
+    const allStatuses = new Set([
+      ...Object.keys(currentCounts),
+      ...Object.keys(previousCounts),
+    ]);
+
+    allStatuses.forEach((statusKey) => {
+      const current = currentCounts[statusKey] || 0;
+      const previous = previousCounts[statusKey] || 0;
+      statusChanges[statusKey] = previous === 0
+        ? (current > 0 ? 100 : 0)
+        : Number((((current - previous) / previous) * 100).toFixed(2));
+    });
+
+    const counts = {};
+    statusCounts.forEach((item) => {
+      counts[item.status] = item.count;
+    });
+
+    const countsByTrack = {};
+    trackCounts.forEach((item) => {
+      countsByTrack[item.track || 'structured'] = item.count;
+    });
+
+    res.status(200).json({
+      invoices,
+      statusCounts: counts,
+      trackCounts: countsByTrack,
+      monthlyStatusChanges: statusChanges,
+      currentMonthCounts: currentCounts,
+      previousMonthCounts: previousCounts,
+      totalAmountExceptDraft: totalAmounts[0]?.totalAmount || 0,
+      totalPaidAmount: paidAmounts[0]?.totalAmount || 0,
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+router.get('/:id', async (req, res) => {
+  try {
+    const invoice = await Invoice.findById(req.params.id).populate(populateInvoice);
+    if (!invoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+
+    res.status(200).json(invoice);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+router.patch('/:id', async (req, res) => {
+  try {
+    const updatedInvoice = await withOptionalTransaction(async (session) => {
+      const invoice = await Invoice.findById(req.params.id).session(session || null);
+      if (!invoice) {
+        const error = new Error('Invoice not found');
+        error.statusCode = 404;
+        throw error;
+      }
+
+      const invoiceUpdates = pickDefined(req.body, [
+        'invoiceDate',
+        'dueDate',
+        'status',
+        'paymentTerms',
+        'paymentMethod',
+        'totalAmount',
+        'notes',
+        'extraEmail',
+      ]);
+
+      if (req.body.invoiceNumber !== undefined) {
+        const invoiceNumber = String(req.body.invoiceNumber || '').trim();
+        if (!invoiceNumber) {
+          const error = new Error('Invoice number cannot be empty');
+          error.statusCode = 400;
+          throw error;
+        }
+
+        const existingNumber = await Invoice.findOne({
+          _id: { $ne: invoice._id },
+          invoiceNumber,
+        }).session(session || null);
+
+        if (existingNumber) {
+          const error = new Error('Invoice number is already in use');
+          error.statusCode = 409;
+          throw error;
+        }
+
+        invoiceUpdates.invoiceNumber = invoiceNumber;
+      }
+
+      if (invoiceUpdates.status) {
+        const allowedStatuses = ['draft', 'unpaid', 'paid', 'overdue', 'cancelled'];
+        if (!allowedStatuses.includes(invoiceUpdates.status)) {
+          const error = new Error('Invalid invoice status');
+          error.statusCode = 400;
+          throw error;
+        }
+      }
+
+      const quotationUpdates = pickDefined(req.body, [
+        'billedBy',
+        'billedTo',
+        'currency',
+        'referenceNumber',
+        'enableTax',
+        'roundOffTotal',
+        'termsConditions',
+        'additionalNotes',
+        'totalAmount',
+      ]);
+
+      if (req.body.items) {
+        quotationUpdates.items = normalizeItems(req.body.items);
+      }
+
+      if (req.body.quotationDate || req.body.invoiceDate) {
+        quotationUpdates.quotationDate = req.body.quotationDate || req.body.invoiceDate;
+      }
+
+      if (Object.keys(quotationUpdates).length > 0) {
+        await Quotation.findByIdAndUpdate(
+          invoice.quotation,
+          {
+            ...quotationUpdates,
+            updatedAt: new Date(),
+          },
+          { new: true, runValidators: true, session }
+        );
+      }
+
+      const changedFields = Object.keys(invoiceUpdates);
+      const invoiceDoc = await Invoice.findByIdAndUpdate(
+        invoice._id,
+        {
+          $set: {
+            ...invoiceUpdates,
+            updatedAt: new Date(),
+          },
+          ...(changedFields.length > 0
+            ? {
+                $push: {
+                  auditTrail: {
+                    action: 'updated',
+                    message: `Updated invoice fields: ${changedFields.join(', ')}`,
+                  },
+                },
+              }
+            : {}),
+        },
+        { new: true, runValidators: true, session }
+      );
+
+      return invoiceDoc;
+    });
+
+    const populatedInvoice = await Invoice.findById(updatedInvoice._id).populate(populateInvoice);
+    res.status(200).json(populatedInvoice);
+  } catch (error) {
+    const statusCode = error.statusCode || (error.code === 11000 ? 409 : 400);
+    const message = error.code === 11000 ? 'Invoice number is already in use' : error.message;
+    res.status(statusCode).json({ message });
+  }
+});
+
+router.patch('/:id/status', async (req, res) => {
+  try {
+    const allowedStatuses = ['draft', 'unpaid', 'paid', 'overdue', 'cancelled'];
+    const { status } = req.body;
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({ message: 'Invalid invoice status' });
+    }
+
+    const invoice = await Invoice.findByIdAndUpdate(
+      req.params.id,
+      {
+        status,
+        updatedAt: new Date(),
+        $push: {
+          auditTrail: {
+            action: 'status_changed',
+            message: `Status changed to ${status}`,
+          },
+        },
+      },
+      { new: true, runValidators: true }
+    ).populate(populateInvoice);
+
+    if (!invoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+
+    res.status(200).json(invoice);
+  } catch (error) {
+    res.status(400).json({ message: error.message });
+  }
+});
 
 module.exports = router;

@@ -16,7 +16,6 @@ router.get('/', async (req, res) => {
 });
 
 router.post('/',async (req,res)=>{
-  console.log(req.body)
     try {
         const {service,description} = req.body
         const serv = new Service({

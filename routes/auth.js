@@ -1,13 +1,16 @@
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const PasswordResetToken = require('../models/PasswordResetToken');
 
-const authMiddleware = require('../middlewares/authMiddleware');
-
 const nodemailer = require('nodemailer');
+
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_LOGIN_ATTEMPTS = 5;
+const loginAttempts = new Map();
 
 const transporter = nodemailer.createTransport({
   service: 'gmail',
@@ -17,12 +20,43 @@ const transporter = nodemailer.createTransport({
   }
 });
 
-// const generateOTP = () => {
-//   return crypto.randomInt(100000, 999999).toString();
-// };
 const generateOTP = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return crypto.randomInt(100000, 1000000).toString();
 };
+
+function normalizeEmail(email = '') {
+  return String(email).trim().toLowerCase();
+}
+
+function getLoginKey(req, email) {
+  return `${req.ip || req.socket.remoteAddress || 'unknown'}:${normalizeEmail(email)}`;
+}
+
+function getAttemptState(key) {
+  const now = Date.now();
+  const state = loginAttempts.get(key);
+
+  if (!state || state.expiresAt <= now) {
+    return { count: 0, expiresAt: now + LOGIN_WINDOW_MS };
+  }
+
+  return state;
+}
+
+function registerFailedLogin(key) {
+  const state = getAttemptState(key);
+  state.count += 1;
+  loginAttempts.set(key, state);
+  return state;
+}
+
+function clearLoginAttempts(key) {
+  loginAttempts.delete(key);
+}
+
+function isRateLimited(key) {
+  return getAttemptState(key).count >= MAX_LOGIN_ATTEMPTS;
+}
 
 
 const sendOTPEmail = async (email, otp) => {
@@ -48,7 +82,8 @@ const sendOTPEmail = async (email, otp) => {
 
 // Register
 router.post('/register', async (req, res) => {
-  const { name, email, password,role } = req.body;
+  const { name, password,role } = req.body;
+  const email = normalizeEmail(req.body.email);
 
   try {
     let user = await User.findOne({ email });
@@ -69,15 +104,30 @@ router.post('/register', async (req, res) => {
 
 // Login
 router.post('/login', async (req, res) => {
-  const { email, password } = req.body;
-console.log(req.body)
+  const email = normalizeEmail(req.body.email);
+  const { password } = req.body;
+  const loginKey = getLoginKey(req, email);
+
+  if (isRateLimited(loginKey)) {
+    return res.status(429).json({
+      message: 'Too many login attempts. Please wait 15 minutes and try again.'
+    });
+  }
+
   try {
     const user = await User.findOne({ email });
-    if (!user) return res.status(400).json({ message: 'Invalid credentials' });
+    if (!user) {
+      registerFailedLogin(loginKey);
+      return res.status(400).json({ message: 'Invalid credentials' });
+    }
 
     const isMatch = await bcrypt.compare(password, user.passwordHash);
-    if (!isMatch) return res.status(400).json({ message: 'Invalid credentials' });
+    if (!isMatch) {
+      registerFailedLogin(loginKey);
+      return res.status(400).json({ message: 'Invalid credentials' });
+    }
 
+    clearLoginAttempts(loginKey);
     const token = jwt.sign({ id: user._id, email: user.email }, process.env.JWT_SECRET, { expiresIn: '1d' });
     res.json({ token, user: { id: user._id, name: user.name, email: user.email,role:user.role } });
   } catch (err) {
@@ -91,7 +141,7 @@ console.log(req.body)
 
 
 router.post('/request-password-reset', async (req, res) => {
-  const { email } = req.body;
+  const email = normalizeEmail(req.body.email);
 
   try {
     const user = await User.findOne({ email });

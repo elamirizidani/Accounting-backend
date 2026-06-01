@@ -2,61 +2,30 @@ const express = require('express');
 const router = express.Router();
 const Quotation = require('../models/Quotation');
 const mongoose = require('mongoose');
-
-
-// const generateQuotationId = async (prefix = 'P-#', length = 2) => {
-//   const count = await Quotation.countDocuments();
-//   const currentYear = new Date().getFullYear();
-//   const lastTwoDigits = currentYear.toString().slice(-2);
-//   const sequenceNumber = count === 0 ? 43 : count + 1;
-//   return prefix + sequenceNumber + `/${lastTwoDigits}`;
-// };
-
-
-const generateQuotationId = async (prefix = 'P-#') => {
-  const currentYear = new Date().getFullYear();
-  const lastTwoDigits = currentYear.toString().slice(-2);
-  
-  // Find the most recent quotation to check the year
-  const lastQuotation = await Quotation.findOne()
-    .sort({ createdAt: -1 })
-    .select('quotationId createdAt');
-  
-  let sequenceNumber;
-  
-  if (!lastQuotation) {
-    // First quotation ever - start from 43
-    sequenceNumber = 43;
-  } else {
-    // Extract year from the last quotation's ID or creation date
-    const lastQuotationYear = lastQuotation.createdAt 
-      ? new Date(lastQuotation.createdAt).getFullYear()
-      : parseInt(lastQuotation.quotationId.split('/')[1]) + 2000;
-    
-    if (lastQuotationYear < currentYear) {
-      // New year - reset to 1
-      sequenceNumber = 1;
-    } else {
-      // Same year - increment from the last number
-      const match = lastQuotation.quotationId.match(new RegExp(`^${prefix}(\\d+)/`));
-      if (match && match[1]) {
-        sequenceNumber = parseInt(match[1]) + 1;
-      } else {
-        sequenceNumber = 43; // Fallback
-      }
-    }
-  }
-  
-  return `${prefix}${sequenceNumber}/${lastTwoDigits}`;
-};
+const {
+  reserveDocumentNumber,
+  withOptionalTransaction,
+} = require('../utils/documentSequences');
 
 
 router.post('/', async (req, res) => {
   try {
-    req.body.quotationId = await generateQuotationId();
-    // console.log(req.body)
-    const quotation = new Quotation(req.body);
-    await quotation.save();
+    const quotation = await withOptionalTransaction(async (session) => {
+      const documentNumber = await reserveDocumentNumber({
+        documentType: 'proforma',
+        date: req.body.quotationDate || new Date(),
+        session,
+      });
+
+      const quotationDoc = new Quotation({
+        ...req.body,
+        quotationId: documentNumber.number,
+      });
+
+      await quotationDoc.save({ session });
+      return quotationDoc;
+    });
+
     res.status(201).send(quotation);
 
   } catch (error) {
@@ -97,7 +66,7 @@ router.get('/:id', async (req, res) => {
       .populate('billedBy')
       .populate('billedTo')
       .populate('items.service')
-      .populate('items.service.code');
+      .populate('items.code');
       
     if (!quotation) {
       return res.status(404).send({ error: 'Quotation not found' });
@@ -116,7 +85,7 @@ router.patch('/:id', async (req, res) => {
   
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-      return res.status(404).send({ error: 'Invalid lpo ID' });
+      return res.status(404).send({ error: 'Invalid quotation ID' });
     }
     
     // Transform items to ensure proper structure
@@ -143,17 +112,17 @@ router.patch('/:id', async (req, res) => {
       });
     }
     
-    const lpo = await Quotation.findByIdAndUpdate(
+    const quotation = await Quotation.findByIdAndUpdate(
       req.params.id,
       req.body,
       { new: true, runValidators: true }
-    ).populate('billedBy').populate('billedTo').populate('items.service');
+    ).populate('billedBy').populate('billedTo').populate('items.service').populate('items.code');
     
-    if (!lpo) {
-      return res.status(404).send({ error: 'lpo not found' });
+    if (!quotation) {
+      return res.status(404).send({ error: 'Quotation not found' });
     }
     
-    res.send(lpo);
+    res.send(quotation);
   } catch (error) {
     // console.log('Error:', error.message);
     // console.log('Full error:', error);

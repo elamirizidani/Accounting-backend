@@ -14,7 +14,7 @@ const itemSchema = new mongoose.Schema({
   code:{ 
       type:  mongoose.Schema.Types.ObjectId, 
       ref:'ServiceCode',
-      required: true
+      required: false
      },
 });
 
@@ -53,6 +53,12 @@ const quotationSchema = new mongoose.Schema({
   signatureName: { type: String },
   signatureImage: { type: String },
   totalAmount:{type: String},
+  convertedToInvoice: { type: Boolean, default: false },
+  invoice: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Invoice',
+    default: null,
+  },
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 });
