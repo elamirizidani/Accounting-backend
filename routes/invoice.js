@@ -22,6 +22,8 @@ const populateInvoice = {
   ],
 };
 
+const VALID_INVOICE_STATUSES = ['draft', 'unpaid', 'paid', 'overdue', 'cancelled'];
+
 function calculateDueDate(invoiceDate) {
   const date = invoiceDate ? new Date(invoiceDate) : new Date();
   date.setDate(date.getDate() + 30);
@@ -47,6 +49,48 @@ function pickDefined(source, keys) {
     }
     return picked;
   }, {});
+}
+
+function parseOptionalDate(value, fieldName) {
+  if (!value) return null;
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    const error = new Error(`${fieldName} must be a valid date`);
+    error.statusCode = 400;
+    throw error;
+  }
+
+  return date;
+}
+
+function resolvePaidAt({ status, paidAt, existingPaidAt }) {
+  if (status === 'paid') {
+    return parseOptionalDate(paidAt, 'paidAt') || existingPaidAt || new Date();
+  }
+
+  return null;
+}
+
+function getInvoiceErrorStatus(error) {
+  if (error.statusCode) return error.statusCode;
+  if (error.code === 11000) return 409;
+  if (error.name === 'ValidationError' || error.name === 'CastError') return 400;
+  return 500;
+}
+
+function getInvoiceErrorMessage(error) {
+  if (error.code === 11000) {
+    return 'A document with this number already exists. Please retry the operation.';
+  }
+
+  if (error.name === 'ValidationError') {
+    return Object.values(error.errors || {})
+      .map((validationError) => validationError.message)
+      .join(', ') || error.message;
+  }
+
+  return error.message;
 }
 
 function getIdempotencyKey(req) {
@@ -124,8 +168,6 @@ router.get('/counters', async (req, res) => {
 
 router.post('/', async (req, res) => {
   const idempotencyKey = getIdempotencyKey(req);
-  console.log(req.body)
-  console.log(idempotencyKey)
   try {
     
     if (idempotencyKey) {
@@ -147,6 +189,13 @@ router.post('/', async (req, res) => {
         session,
       });
 
+      const status = req.body.invoiceStatus || req.body.status || 'unpaid';
+      if (!VALID_INVOICE_STATUSES.includes(status)) {
+        const error = new Error('Invalid invoice status');
+        error.statusCode = 400;
+        throw error;
+      }
+
       const invoiceDoc = new Invoice({
         invoiceNumber: invoiceNumber.number,
         invoiceTrack: invoiceNumber.track,
@@ -156,7 +205,8 @@ router.post('/', async (req, res) => {
         quotation: quotationData._id,
         invoiceDate,
         dueDate: req.body.dueDate || calculateDueDate(invoiceDate),
-        status: req.body.invoiceStatus || req.body.status || 'unpaid',
+        status,
+        paidAt: resolvePaidAt({ status, paidAt: req.body.paidAt }),
         paymentTerms: req.body.paymentTerms || 'Due on receipt',
         totalAmount: req.body.totalAmount || quotationData.totalAmount,
         paymentMethod: req.body.paymentMethod || '',
@@ -181,13 +231,7 @@ router.post('/', async (req, res) => {
     const populatedInvoice = await Invoice.findById(invoice._id).populate(populateInvoice);
     res.status(201).json(populatedInvoice);
   } catch (error) {
-    console.log(error)
-    const statusCode = error.statusCode || (error.code === 11000 ? 409 : 500);
-    const message = error.code === 11000
-      ? 'A document with this number already exists. Please retry the operation.'
-      : error.message;
-
-    res.status(statusCode).json({ message });
+    res.status(getInvoiceErrorStatus(error)).json({ message: getInvoiceErrorMessage(error) });
   }
 });
 
@@ -343,6 +387,39 @@ router.get('/:id', async (req, res) => {
   }
 });
 
+router.delete('/:id', async (req, res) => {
+  try {
+    const invoice = await withOptionalTransaction(async (session) => {
+      const invoiceDoc = await Invoice.findById(req.params.id).session(session || null);
+      if (!invoiceDoc) {
+        const error = new Error('Invoice not found');
+        error.statusCode = 404;
+        throw error;
+      }
+
+      await Quotation.findByIdAndUpdate(
+        invoiceDoc.quotation,
+        {
+          convertedToInvoice: false,
+          invoice: null,
+          updatedAt: new Date(),
+        },
+        { session }
+      );
+
+      await Invoice.deleteOne({ _id: invoiceDoc._id }).session(session || null);
+      return invoiceDoc;
+    });
+
+    res.status(200).json({
+      message: 'Invoice deleted successfully',
+      invoiceNumber: invoice.invoiceNumber,
+    });
+  } catch (error) {
+    res.status(getInvoiceErrorStatus(error)).json({ message: getInvoiceErrorMessage(error) });
+  }
+});
+
 router.patch('/:id', async (req, res) => {
   try {
     const updatedInvoice = await withOptionalTransaction(async (session) => {
@@ -387,12 +464,19 @@ router.patch('/:id', async (req, res) => {
       }
 
       if (invoiceUpdates.status) {
-        const allowedStatuses = ['draft', 'unpaid', 'paid', 'overdue', 'cancelled'];
-        if (!allowedStatuses.includes(invoiceUpdates.status)) {
+        if (!VALID_INVOICE_STATUSES.includes(invoiceUpdates.status)) {
           const error = new Error('Invalid invoice status');
           error.statusCode = 400;
           throw error;
         }
+      }
+
+      if (invoiceUpdates.status || req.body.paidAt !== undefined) {
+        invoiceUpdates.paidAt = resolvePaidAt({
+          status: invoiceUpdates.status || invoice.status,
+          paidAt: req.body.paidAt,
+          existingPaidAt: invoice.paidAt,
+        });
       }
 
       const quotationUpdates = pickDefined(req.body, [
@@ -455,29 +539,42 @@ router.patch('/:id', async (req, res) => {
     res.status(200).json(populatedInvoice);
   } catch (error) {
     const statusCode = error.statusCode || (error.code === 11000 ? 409 : 400);
-    const message = error.code === 11000 ? 'Invoice number is already in use' : error.message;
+    const message = error.code === 11000 ? 'Invoice number is already in use' : getInvoiceErrorMessage(error);
     res.status(statusCode).json({ message });
   }
 });
 
 router.patch('/:id/status', async (req, res) => {
   try {
-    const allowedStatuses = ['draft', 'unpaid', 'paid', 'overdue', 'cancelled'];
     const { status } = req.body;
 
-    if (!allowedStatuses.includes(status)) {
+    if (!VALID_INVOICE_STATUSES.includes(status)) {
       return res.status(400).json({ message: 'Invalid invoice status' });
     }
+
+    const existingInvoice = await Invoice.findById(req.params.id);
+    if (!existingInvoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+
+    const paidAt = resolvePaidAt({
+      status,
+      paidAt: req.body.paidAt,
+      existingPaidAt: existingInvoice.paidAt,
+    });
 
     const invoice = await Invoice.findByIdAndUpdate(
       req.params.id,
       {
         status,
+        paidAt,
         updatedAt: new Date(),
         $push: {
           auditTrail: {
             action: 'status_changed',
-            message: `Status changed to ${status}`,
+            message: status === 'paid'
+              ? `Status changed to paid on ${paidAt.toISOString().slice(0, 10)}`
+              : `Status changed to ${status}`,
           },
         },
       },

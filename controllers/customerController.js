@@ -119,6 +119,38 @@ exports.createCustomer = async (req, res) => {
   }
 };
 
+exports.updateCustomer = async (req, res) => {
+  try {
+    const allowedFields = ['name', 'address', 'phone', 'email'];
+    const updates = allowedFields.reduce((payload, field) => {
+      if (req.body[field] !== undefined) {
+        payload[field] = req.body[field];
+      }
+      return payload;
+    }, {});
+
+    if (updates.email) {
+      updates.email = String(updates.email).trim().toLowerCase();
+    }
+
+    updates.updatedAt = new Date();
+
+    const customer = await Customer.findByIdAndUpdate(
+      req.params.id,
+      updates,
+      { new: true, runValidators: true }
+    );
+
+    if (!customer) {
+      return res.status(404).json({ message: 'Customer not found' });
+    }
+
+    res.status(200).json(customer);
+  } catch (err) {
+    res.status(err.name === 'CastError' ? 404 : 400).json({ message: err.message });
+  }
+};
+
 
 
 exports.specificCustomer =async (req, res) => {

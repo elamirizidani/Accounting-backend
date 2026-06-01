@@ -29,6 +29,7 @@ const invoiceSchema = new mongoose.Schema({
   paymentMethod: String,
   totalAmount:String,
   notes: String,
+  paidAt: { type: Date, default: null },
   extraEmail: {type: String,default:null},
   issuedAt: { type: Date },
   auditTrail: [{

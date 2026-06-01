@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const Quotation = require('../models/Quotation');
+const Invoice = require('../models/Invoice');
 const mongoose = require('mongoose');
 const {
   reserveDocumentNumber,
@@ -137,11 +138,17 @@ router.delete('/:id', async (req, res) => {
       return res.status(404).send({ error: 'Invalid quotation ID' });
     }
     
-    const quotation = await Quotation.findByIdAndDelete(req.params.id);
+    const quotation = await Quotation.findById(req.params.id);
     
     if (!quotation) {
       return res.status(404).send({ error: 'Quotation not found' });
     }
+
+    if (quotation.invoice) {
+      await Invoice.findByIdAndDelete(quotation.invoice);
+    }
+
+    await Quotation.findByIdAndDelete(req.params.id);
     
     res.send({ message: 'Quotation deleted successfully' });
   } catch (error) {
