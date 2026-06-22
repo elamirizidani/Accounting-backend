@@ -97,6 +97,13 @@ function getIdempotencyKey(req) {
   return req.get('Idempotency-Key') || req.body.idempotencyKey || randomUUID();
 }
 
+function serializeIdempotentInvoice(invoice, field) {
+  return {
+    ...invoice.toObject(),
+    [field]: true,
+  };
+}
+
 function getInvoiceTrack(req) {
   const requestedTrack = req.body.invoiceTrack || req.body.track || req.body.invoiceType || 'structured';
   const track = normalizeTrack(requestedTrack);
@@ -108,6 +115,31 @@ function getInvoiceTrack(req) {
   }
 
   return track;
+}
+
+async function reserveAvailableInvoiceNumber({ track, date, session }) {
+  const maxAttempts = 100;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const candidate = await reserveDocumentNumber({
+      documentType: 'invoice',
+      track,
+      date,
+      session,
+    });
+
+    const existingNumberQuery = Invoice.exists({ invoiceNumber: candidate.number });
+    if (session) existingNumberQuery.session(session);
+    const existingNumber = await existingNumberQuery;
+
+    if (!existingNumber) {
+      return candidate;
+    }
+  }
+
+  const error = new Error('Unable to reserve an available invoice number. Review the invoice counter configuration.');
+  error.statusCode = 409;
+  throw error;
 }
 
 async function getOrCreateQuotation(req, session) {
@@ -131,10 +163,21 @@ async function getOrCreateQuotation(req, session) {
       throw error;
     }
 
-    if (quotationData.convertedToInvoice && quotationData.invoice) {
-      const error = new Error('This quotation has already been converted to an invoice');
-      error.statusCode = 409;
-      throw error;
+    if (quotationData.convertedToInvoice || quotationData.invoice) {
+      const existingInvoice = await Invoice.findOne({ quotation: quotationData._id })
+        .session(session || null);
+
+      if (existingInvoice) {
+        const error = new Error('This quotation has already been converted to an invoice');
+        error.statusCode = 409;
+        error.existingInvoiceId = existingInvoice._id;
+        throw error;
+      }
+
+      // Repair a stale conversion flag when its linked invoice no longer exists.
+      quotationData.convertedToInvoice = false;
+      quotationData.invoice = null;
+      await quotationData.save({ session });
     }
 
     return quotationData;
@@ -169,11 +212,19 @@ router.get('/counters', async (req, res) => {
 router.post('/', async (req, res) => {
   const idempotencyKey = getIdempotencyKey(req);
   try {
-    
+    if (req.body.quotation) {
+      const existingConvertedInvoice = await Invoice.findOne({ quotation: req.body.quotation })
+        .populate(populateInvoice);
+
+      if (existingConvertedInvoice) {
+        return res.status(200).json(serializeIdempotentInvoice(existingConvertedInvoice, 'conversionReused'));
+      }
+    }
+
     if (idempotencyKey) {
       const existingInvoice = await Invoice.findOne({ idempotencyKey }).populate(populateInvoice);
       if (existingInvoice) {
-        return res.status(200).json(existingInvoice);
+        return res.status(200).json(serializeIdempotentInvoice(existingInvoice, 'idempotentReplay'));
       }
     }
 
@@ -182,8 +233,7 @@ router.post('/', async (req, res) => {
     const invoice = await withOptionalTransaction(async (session) => {
       const quotationData = await getOrCreateQuotation(req, session);
       const invoiceDate = req.body.invoiceDate || new Date();
-      const invoiceNumber = await reserveDocumentNumber({
-        documentType: 'invoice',
+      const invoiceNumber = await reserveAvailableInvoiceNumber({
         track,
         date: invoiceDate,
         session,
@@ -231,6 +281,13 @@ router.post('/', async (req, res) => {
     const populatedInvoice = await Invoice.findById(invoice._id).populate(populateInvoice);
     res.status(201).json(populatedInvoice);
   } catch (error) {
+    if (error.existingInvoiceId) {
+      const existingInvoice = await Invoice.findById(error.existingInvoiceId).populate(populateInvoice);
+      if (existingInvoice) {
+        return res.status(200).json(serializeIdempotentInvoice(existingInvoice, 'conversionReused'));
+      }
+    }
+
     res.status(getInvoiceErrorStatus(error)).json({ message: getInvoiceErrorMessage(error) });
   }
 });

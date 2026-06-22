@@ -165,6 +165,9 @@ async function reserveDocumentNumber({ documentType, track = 'default', date = n
     sequence: counter.seq,
     number: formatSequenceNumber(counter.seq, {
       ...defaults,
+      prefix: counter.prefix ?? defaults.prefix,
+      suffix: counter.suffix ?? defaults.suffix,
+      padding: Number.isInteger(counter.padding) ? counter.padding : defaults.padding,
       date,
     }),
   };
