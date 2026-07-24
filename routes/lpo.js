@@ -10,6 +10,38 @@ const {
 
 router.post('/', async (req, res) => {
   try {
+    // Normalize items the same way the PATCH route does, so POST isn't more
+    // fragile than PATCH for the same payload.
+    if (Array.isArray(req.body.items)) {
+      req.body.items = req.body.items.map((item) => {
+        if (item.service && typeof item.service === 'object') {
+          item.service = item.service._id || item.service;
+        }
+        if (item.code && typeof item.code === 'object') {
+          item.code = item.code._id || item.code;
+        }
+        if (typeof item.quantity === 'string') item.quantity = Number(item.quantity);
+        if (typeof item.unitCost === 'string') item.unitCost = Number(item.unitCost);
+        if (typeof item.vat === 'string') item.vat = Number(item.vat);
+        if (typeof item.total === 'string') item.total = Number(item.total);
+        return item;
+      });
+    }
+
+    // Fail fast with a clear message instead of an opaque Mongoose cast error.
+    if (!req.body.billedBy) {
+      return res.status(400).send({ error: 'billedBy (company) is required' });
+    }
+    if (!req.body.billedTo) {
+      return res.status(400).send({ error: 'billedTo (vendor/customer) is required' });
+    }
+    const badItem = (req.body.items || []).find((item) => !item.service || !item.code);
+    if (badItem) {
+      return res.status(400).send({
+        error: 'Each item requires a Service Code and a Service. Pick a Service Code before adding a service.',
+      });
+    }
+
     const lpo = await withOptionalTransaction(async (session) => {
       const documentNumber = await reserveDocumentNumber({
         documentType: 'lpo',
@@ -30,6 +62,7 @@ router.post('/', async (req, res) => {
     res.status(201).send(lpo);
 
   } catch (error) {
+    console.error('POST /api/lpo failed:', error.message);
     res.status(400).send({ error: error.message });
   }
 });
